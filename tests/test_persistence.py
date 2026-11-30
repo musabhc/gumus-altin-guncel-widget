@@ -313,6 +313,48 @@ class TestDynamicMarketPersistence(unittest.TestCase):
 
 
 class TestHistoricalChartInfrastructure(unittest.TestCase):
+    def test_mini_chart_keeps_previous_window_when_opening_has_one_sample(self):
+        widget = widget_module.PiyasaWidget.__new__(widget_module.PiyasaWidget)
+        widget.watchlist = instruments.default_watchlist() + [
+            {"key": "asels_is", "label": "Aselsan", "symbol": "ASELS.IS", "source": "direct"},
+        ]
+        friday = [
+            ("2026-11-27T18:00:00", 310.0),
+            ("2026-11-27T18:05:00", 314.0),
+        ]
+        opening = ("2026-11-30T10:10:00", 316.0)
+        next_sample = ("2026-11-30T10:15:00", 320.0)
+        with tempfile.TemporaryDirectory() as directory:
+            db = history.MarketHistoryDB(os.path.join(directory, "history.db"))
+            widget.history_db = db
+            try:
+                for key, interval in (("thyao", "live"), ("asels_is", "5m")):
+                    with self.subTest(interval=interval):
+                        instrument = widget._instrument_by_key(key)
+                        db.insert_history_rows(instrument, [opening], interval)
+                        self.assertEqual(widget._sparkline_data(key, 316), ([opening], None, ()))
+                        db.insert_history_rows(instrument, friday, interval)
+                        if interval == "live":
+                            db.conn.execute(
+                                "UPDATE market_price_history SET timestamp = ? "
+                                "WHERE instrument_key = ? AND timestamp = ?",
+                                (friday[-1][0] + ".125000", key, friday[-1][0]),
+                            )
+                            db.insert_history_rows(
+                                instrument, [("2026-11-28T18:00:00", 314.0)], interval
+                            )
+
+                        self.assertEqual(widget._cached_history_series(key, 86400)[0], [opening])
+                        self.assertEqual(widget._sparkline_data(key, 316), (friday, None, ()))
+
+                        db.insert_history_rows(instrument, [next_sample], interval)
+                        rows, change, breaks = widget._sparkline_data(key, 320)
+                        self.assertEqual(rows, [opening, next_sample])
+                        self.assertAlmostEqual(change, (320 - 316) / 316 * 100)
+                        self.assertEqual(breaks, ())
+            finally:
+                db.conn.close()
+
     def test_live_chart_recovers_prices_before_legacy_flat_tail(self):
         widget = widget_module.PiyasaWidget.__new__(widget_module.PiyasaWidget)
         widget.watchlist = instruments.default_watchlist()

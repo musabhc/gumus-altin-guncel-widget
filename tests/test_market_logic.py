@@ -2,12 +2,13 @@
 
 from datetime import datetime, timedelta
 from unittest import TestCase, main as unittest_main
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from piyasa import windows
 from piyasa.market.quotes import quote_time, session_from_metadata
 from piyasa.market.series import sample_chart_rows
 from piyasa.ui.rendering import render_chart_line
+from piyasa.widget import PiyasaWidget
 
 
 class TestMarketHours(TestCase):
@@ -31,6 +32,22 @@ class TestMarketHours(TestCase):
         self.assertGreater(image.getpixel((7, 8))[3], 0)
         self.assertEqual(image.getpixel((21, 8))[3], 0)
         self.assertEqual(image.getpixel((21, 14))[3], 0)
+
+    def test_flat_sparkline_draws_a_line_and_preserves_gaps(self):
+        widget = PiyasaWidget.__new__(PiyasaWidget)
+        widget.color_text_muted = "#888888"
+        canvas = MagicMock(spec=["winfo_width", "winfo_height", "bind", "create_image"])
+        canvas.winfo_width.return_value = 62
+        canvas.winfo_height.return_value = 22
+        start = datetime(2026, 11, 30, 10)
+        rows = [(start + timedelta(minutes=offset), 316.0) for offset in (0, 5, 35, 40)]
+        with patch("piyasa.widget.ImageTk.PhotoImage", side_effect=lambda image, master: image):
+            widget._draw_sparkline(canvas, rows, "#FFFFFF", breaks=(2,))
+
+        image = canvas._line_image
+        self.assertGreater(image.getpixel((5, 11))[3], 0)
+        self.assertEqual(image.getpixel((31, 11))[3], 0)
+        self.assertGreater(image.getpixel((56, 11))[3], 0)
 
 
 class TestUpdateManager(TestCase):

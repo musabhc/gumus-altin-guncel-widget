@@ -310,12 +310,16 @@ class MarketHistoryDB:
         intervals=None,
         anchor_to_latest=False,
         anchor_to_latest_change=False,
+        before=None,
     ):
         delta = timedelta(hours=hours) if hours is not None else timedelta(days=days)
         clauses = ["instrument_key = ?", "price > 0"]
         params = [instrument_key]
         self._append_source_filter(clauses, params, source_symbol)
         self._append_interval_filter(clauses, params, intervals)
+        if before is not None:
+            clauses.append("timestamp < ?")
+            params.append(before)
         end_at = None
         query = "SELECT timestamp, price FROM market_price_history WHERE " + " AND ".join(clauses)
         with self._lock:
@@ -330,7 +334,7 @@ class MarketHistoryDB:
             cutoff = normalize_history_timestamp(end_at - delta)
             return self.conn.execute(
                 query + " AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp",
-                (*params, cutoff, normalize_history_timestamp(end_at)),
+                (*params, cutoff, end_at.isoformat()),
             ).fetchall()
 
     def _last_price_change(self, query, params, latest):

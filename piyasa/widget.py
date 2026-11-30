@@ -949,13 +949,29 @@ class PiyasaWidget:
         return f"{sign}{turkish_number(change_pct, 1)}%"
 
     def _sparkline_data(self, key, current_value):
-        """Use one history series for the line and its change badge."""
+        """Use earlier history for the line when the latest window has one price."""
+        seconds = self._sparkline_period_seconds()
+        rows = []
         try:
-            rows, _source, interval = self._cached_history_series(
-                key, self._sparkline_period_seconds()
-            )
+            rows, source, interval = self._cached_history_series(key, seconds)
+            if len(rows) == 1 and seconds:
+                previous = self.history_db.get_history(
+                    key,
+                    source_symbol=source,
+                    hours=seconds / 3600,
+                    intervals=(interval,),
+                    anchor_to_latest=interval != "live",
+                    anchor_to_latest_change=interval == "live",
+                    before=rows[0][0],
+                )
+                previous = history_rows_in_window(previous, seconds)
+                if interval == "live":
+                    previous = price_changes(previous)
+                if len(previous) > 1:
+                    sampled, breaks = sample_chart_rows(previous, 40, interval)
+                    return sampled, None, breaks
         except Exception:
-            rows = []
+            pass
         if len(rows) < 2:
             if not rows and (price := positive_price(current_value)):
                 rows = [(None, price)]
@@ -1003,7 +1019,7 @@ class PiyasaWidget:
             if render_key == getattr(canvas, "_sparkline_render_key", None):
                 return
             values = [float(row[1]) for row in rows]
-            if not values or min(values) == max(values):
+            if len(values) < 2:
                 points = [(width / 2, height / 2)] if values else []
                 image = render_chart_line(width, height, points, self.color_text_muted, endpoint=1.75)
             else:
@@ -1013,9 +1029,11 @@ class PiyasaWidget:
                 points = []
                 for ratio, value in zip(self._history_x_ratios(times), values):
                     x = (width - 4) * ratio + 2
-                    y = (height - 6) * (max_v - value) / value_range + 3
+                    height_ratio = (max_v - value) / value_range if value_range else 0.5
+                    y = (height - 6) * height_ratio + 3
                     points.append((x, y))
-                image = render_chart_line(width, height, points, color, endpoint=1.75, breaks=breaks)
+                line_color = color if value_range else self.color_text_muted
+                image = render_chart_line(width, height, points, line_color, endpoint=1.75, breaks=breaks)
             photo = ImageTk.PhotoImage(image, master=canvas)
             if hasattr(canvas, "_line_item"):
                 canvas.itemconfigure(canvas._line_item, image=photo)
@@ -1043,7 +1061,10 @@ class PiyasaWidget:
                     badge.config(bg=self.color_success_bg, fg=self.color_success)
                 else:
                     badge.config(bg=self.color_danger_bg, fg=self.color_danger)
-            color = self.color_danger if change_pct is not None and change_pct < 0 else self.color_success
+            if change_pct is None:
+                color = self.color_text_muted
+            else:
+                color = self.color_danger if change_pct < 0 else self.color_success
             self._draw_sparkline(self.price_spark_canvases.get(key), rows, color, breaks)
 
     def _format_tl(self, value, decimals=0):
