@@ -11,14 +11,70 @@ from piyasa.market.series import normalize_history_timestamp, parse_history_time
 from piyasa.paths import app_path, log_message
 
 
+REQUIRED_HISTORY_SCHEMA = {
+    "market_price_history",
+    "market_history_sync",
+    "idx_market_price_history_key_time",
+    "idx_market_price_history_key_source_time",
+    "idx_market_history_unique_bar",
+}
+LEGACY_SOURCE_FILTER = "source_symbol IS NULL AND instrument_key IN ('gumus_ons', 'gumus_tl')"
+MISSING_INTERVAL_FILTER = "interval IS NULL OR interval = ''"
+INVALID_PRICE_FILTER = "price IS NULL OR price <= 0"
+INVALID_LEGACY_PRICE_FILTER = (
+    "ons_gumus IS NULL OR ons_gumus <= 0 "
+    "OR gram_gumus_tl IS NULL OR gram_gumus_tl <= 0 "
+    "OR gram_altin_tl IS NULL OR gram_altin_tl <= 0 "
+    "OR dolar IS NULL OR dolar <= 0"
+)
+
+
+class MarketHistoryBusyError(sqlite3.OperationalError):
+    """The history database stayed locked during startup."""
+
+
 class MarketHistoryDB:
     def __init__(self, db_name="market_history.db"):
         self.db_path = db_name if os.path.isabs(db_name) else app_path(db_name)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._lock = threading.RLock()
-        self._create_table()
-        self.cleanup_bad_records()
-        self._migrate_legacy_history()
+        try:
+            if self._needs_initialization():
+                with self.conn:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    if self._needs_initialization():
+                        self._create_table()
+                        self._cleanup_bad_records()
+                        self._migrate_legacy_history()
+        except sqlite3.OperationalError as error:
+            self.conn.close()
+            code = getattr(error, "sqlite_errorcode", 0) & 0xff
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise MarketHistoryBusyError(str(error)) from error
+            raise
+        except Exception:
+            self.conn.close()
+            raise
+
+    def _needs_initialization(self):
+        # An initialized database can open while another connection is writing.
+        schema = {
+            row[0]
+            for row in self.conn.execute("SELECT name FROM sqlite_master")
+        }
+        if not REQUIRED_HISTORY_SCHEMA <= schema:
+            return True
+        if self.conn.execute(
+            "SELECT 1 FROM market_price_history "
+            f"WHERE ({LEGACY_SOURCE_FILTER}) OR ({MISSING_INTERVAL_FILTER}) "
+            f"OR ({INVALID_PRICE_FILTER}) LIMIT 1"
+        ).fetchone():
+            return True
+        return "market_history" in schema and self.conn.execute(
+            "SELECT 1 FROM market_history "
+            f"WHERE ({INVALID_LEGACY_PRICE_FILTER}) "
+            "OR NOT EXISTS (SELECT 1 FROM market_price_history) LIMIT 1"
+        ).fetchone() is not None
 
     def _create_table(self):
         with self._lock:
@@ -52,12 +108,12 @@ class MarketHistoryDB:
                 )
             self.conn.execute(
                 "UPDATE market_price_history SET source_symbol = ? "
-                "WHERE source_symbol IS NULL AND instrument_key IN (?, ?)",
-                (LEGACY_SILVER_FUTURES_SYMBOL, "gumus_ons", "gumus_tl")
+                f"WHERE {LEGACY_SOURCE_FILTER}",
+                (LEGACY_SILVER_FUTURES_SYMBOL,)
             )
             self.conn.execute(
                 "UPDATE market_price_history SET interval = 'live' "
-                "WHERE interval IS NULL OR interval = ''"
+                f"WHERE {MISSING_INTERVAL_FILTER}"
             )
             unique_index_exists = self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'index' "
@@ -97,7 +153,6 @@ class MarketHistoryDB:
                     PRIMARY KEY (instrument_key, source_symbol, interval)
                 )
             """)
-            self.conn.commit()
 
     def _table_exists(self, table_name):
         with self._lock:
@@ -107,86 +162,66 @@ class MarketHistoryDB:
             )
             return cursor.fetchone() is not None
 
-    def cleanup_bad_records(self):
-        """Veritabanındaki sıfır veya None değerli bozuk kayıtları temizle."""
-        try:
-            self.conn.execute(
-                "DELETE FROM market_price_history WHERE price IS NULL OR price <= 0"
-            )
-            self.conn.commit()
-        except Exception as e:
-            log_message(f"Dinamik geçmiş temizlik hatası: {e}")
-
-        if not self._table_exists("market_history"):
-            return
-        try:
+    def _cleanup_bad_records(self):
+        self.conn.execute(f"DELETE FROM market_price_history WHERE {INVALID_PRICE_FILTER}")
+        if self._table_exists("market_history"):
             deleted = self.conn.execute(
-                "DELETE FROM market_history WHERE ons_gumus IS NULL OR ons_gumus <= 0 "
-                "OR gram_gumus_tl IS NULL OR gram_gumus_tl <= 0 "
-                "OR gram_altin_tl IS NULL OR gram_altin_tl <= 0 "
-                "OR dolar IS NULL OR dolar <= 0"
+                f"DELETE FROM market_history WHERE {INVALID_LEGACY_PRICE_FILTER}"
             ).rowcount
-            if deleted > 0:
-                self.conn.commit()
+            if deleted:
                 log_message(f"Veritabanından {deleted} bozuk kayıt temizlendi.")
-        except Exception as e:
-            log_message(f"Temizlik hatası: {e}")
 
     def _migrate_legacy_history(self):
         if not self._table_exists("market_history"):
             return
 
-        try:
-            existing = self.conn.execute(
-                "SELECT COUNT(*) FROM market_price_history"
-            ).fetchone()[0]
-            if existing:
-                return
+        existing = self.conn.execute(
+            "SELECT 1 FROM market_price_history LIMIT 1"
+        ).fetchone()
+        if existing:
+            return
 
-            rows = self.conn.execute(
-                "SELECT timestamp, ons_gumus, gram_gumus_tl, gram_altin_tl, dolar "
-                "FROM market_history ORDER BY timestamp"
-            ).fetchall()
-            migrated = 0
-            legacy_labels = {
-                "gumus_ons": "Gümüş ONS",
-                "gumus_tl": "Gümüş TL",
-                "altin_tl": "Altın TL",
-                "dolar": "Dolar",
+        rows = self.conn.execute(
+            "SELECT timestamp, ons_gumus, gram_gumus_tl, gram_altin_tl, dolar "
+            "FROM market_history ORDER BY timestamp"
+        ).fetchall()
+        migrated = 0
+        legacy_labels = {
+            "gumus_ons": "Gümüş ONS",
+            "gumus_tl": "Gümüş TL",
+            "altin_tl": "Altın TL",
+            "dolar": "Dolar",
+        }
+        legacy_sources = {
+            "gumus_ons": LEGACY_SILVER_FUTURES_SYMBOL,
+            "gumus_tl": LEGACY_SILVER_FUTURES_SYMBOL,
+            "altin_tl": "GC=F",
+            "dolar": "TRY=X",
+        }
+        for timestamp, ons_gumus, gram_gumus_tl, gram_altin_tl, dolar in rows:
+            values = {
+                "gumus_ons": ons_gumus,
+                "gumus_tl": gram_gumus_tl,
+                "altin_tl": gram_altin_tl,
+                "dolar": dolar,
             }
-            legacy_sources = {
-                "gumus_ons": LEGACY_SILVER_FUTURES_SYMBOL,
-                "gumus_tl": LEGACY_SILVER_FUTURES_SYMBOL,
-                "altin_tl": "GC=F",
-                "dolar": "TRY=X",
-            }
-            for timestamp, ons_gumus, gram_gumus_tl, gram_altin_tl, dolar in rows:
-                values = {
-                    "gumus_ons": ons_gumus,
-                    "gumus_tl": gram_gumus_tl,
-                    "altin_tl": gram_altin_tl,
-                    "dolar": dolar,
-                }
-                for key, value in values.items():
-                    if value and value > 0:
-                        self.conn.execute(
-                            "INSERT OR IGNORE INTO market_price_history "
-                            "(timestamp, instrument_key, label, source_symbol, price) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (
-                                timestamp,
-                                key,
-                                legacy_labels[key],
-                                legacy_sources[key],
-                                float(value),
-                            )
+            for key, value in values.items():
+                if value and value > 0:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO market_price_history "
+                        "(timestamp, instrument_key, label, source_symbol, price) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            timestamp,
+                            key,
+                            legacy_labels[key],
+                            legacy_sources[key],
+                            float(value),
                         )
-                        migrated += 1
-            if migrated:
-                self.conn.commit()
-                log_message(f"{migrated} legacy fiyat kaydi dinamik gecmise tasindi.")
-        except Exception as e:
-            log_message(f"Legacy gecmis tasima hatasi: {e}")
+                    )
+                    migrated += 1
+        if migrated:
+            log_message(f"{migrated} legacy fiyat kaydi dinamik gecmise tasindi.")
 
     def insert(self, ons_gumus, gram_gumus_tl, gram_altin_tl, dolar):
         prices = {
@@ -263,7 +298,7 @@ class MarketHistoryDB:
             )
         if not prepared:
             return 0
-        with self._lock:
+        with self._lock, self.conn:
             before = self.conn.total_changes
             self.conn.executemany(
                 "INSERT OR IGNORE INTO market_price_history "
@@ -272,8 +307,6 @@ class MarketHistoryDB:
                 prepared,
             )
             inserted = self.conn.total_changes - before
-            if inserted:
-                self.conn.commit()
         return inserted
 
     @staticmethod
@@ -454,7 +487,7 @@ class MarketHistoryDB:
         timestamp=None,
     ):
         synced_at = normalize_history_timestamp(timestamp or datetime.now())
-        with self._lock:
+        with self._lock, self.conn:
             self.conn.execute(
                 "INSERT INTO market_history_sync "
                 "(instrument_key, source_symbol, interval, synced_at) "
@@ -463,4 +496,3 @@ class MarketHistoryDB:
                 "DO UPDATE SET synced_at = excluded.synced_at",
                 (instrument_key, source_symbol or "", interval, synced_at),
             )
-            self.conn.commit()

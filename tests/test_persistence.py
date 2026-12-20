@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
@@ -276,6 +277,53 @@ class TestDynamicMarketPersistence(unittest.TestCase):
             self.assertEqual(stats[0], 40.0)
         finally:
             db.conn.close()
+
+    def test_initialized_history_opens_while_another_connection_is_writing(self):
+        db_path = os.path.join(self.tmp.name, "history.db")
+        with closing(history.MarketHistoryDB(db_path).conn) as conn:
+            conn.execute(
+                "INSERT INTO market_price_history (timestamp, instrument_key, price) "
+                "VALUES ('2026-12-18T12:00:00', 'thyao', 300)"
+            )
+            conn.commit()
+
+        with closing(sqlite3.connect(db_path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE market_price_history SET price = 310")
+            db = history.MarketHistoryDB(db_path)
+            try:
+                self.assertEqual(db.get_stats("thyao")[0], 300)
+                self.assertFalse(db.conn.in_transaction)
+            finally:
+                db.conn.close()
+
+    def test_duplicate_provider_bars_release_the_write_lock(self):
+        db_path = os.path.join(self.tmp.name, "history.db")
+        db = history.MarketHistoryDB(db_path)
+        self.addCleanup(db.conn.close)
+        instrument = {"key": "thyao", "symbol": "THYAO.IS"}
+        rows = [("2026-12-18T12:00:00", 300)]
+
+        self.assertEqual(db.insert_history_rows(instrument, rows, "5m"), 1)
+        self.assertEqual(db.insert_history_rows(instrument, [(rows[0][0], 310)], "5m"), 0)
+        self.assertFalse(db.conn.in_transaction)
+        self.assertEqual(db.get_all_history("thyao"), rows)
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+
+    def test_startup_retries_when_the_history_database_is_locked(self):
+        widget = MagicMock()
+        with (
+            patch.object(widget_module, "PiyasaWidget", side_effect=[
+                history.MarketHistoryBusyError(), widget,
+            ]) as create_widget,
+            patch.object(widget_module.messagebox, "askretrycancel", return_value=True) as dialog,
+        ):
+            widget_module.main()
+
+        self.assertEqual(create_widget.call_count, 2)
+        dialog.assert_called_once()
+        widget.run.assert_called_once_with()
 
     def test_silver_history_can_be_filtered_by_quote_source(self):
         db_path = os.path.join(self.tmp.name, "source_history.db")

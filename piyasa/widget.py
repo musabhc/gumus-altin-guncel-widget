@@ -21,7 +21,7 @@ import yfinance as yf
 from PIL import Image, ImageDraw, ImageTk
 
 from piyasa.market.cache import market_data_for_save, normalize_market_data
-from piyasa.market.history import MarketHistoryDB
+from piyasa.market.history import MarketHistoryBusyError, MarketHistoryDB
 from piyasa.market.instruments import (
     SILVER_HISTORY_PROXY_SYMBOL,
     SILVER_SPOT_API_URL,
@@ -129,6 +129,7 @@ class PiyasaWidget:
 
     def __init__(self):
         enable_high_dpi()
+        self.history_db = MarketHistoryDB()
         self.root = tk.Tk()
         self.root.title("Market Widget")
 
@@ -180,7 +181,6 @@ class PiyasaWidget:
         self.um = UpdateManager(VERSION, GITHUB_REPO)
         self.watchlist_manager = WatchlistManager()
         self.watchlist = self.watchlist_manager.instruments
-        self.history_db = MarketHistoryDB()
         self.current_page = 0
         self._fetch_lock = threading.Lock()
         self._history_fetch_lock = threading.Lock()
@@ -2916,4 +2916,16 @@ class PiyasaWidget:
 
 
 def main():
-    PiyasaWidget().run()
+    while True:
+        try:
+            widget = PiyasaWidget()
+        except MarketHistoryBusyError:
+            if not messagebox.askretrycancel(
+                "Piyasa açılamadı",
+                "Fiyat geçmişi veritabanı şu anda kilitli. Başka bir Piyasa penceresi "
+                "veya veritabanını kullanan bir uygulama açıksa kapatıp tekrar deneyin.",
+            ):
+                return
+        else:
+            widget.run()
+            return
