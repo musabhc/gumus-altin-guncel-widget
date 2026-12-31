@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 import math
 
+from piyasa.market.instruments import TROY_OUNCE_GRAMS
+
 
 TURKEY_TIME = timezone(timedelta(hours=3))
 SESSIONS = {
@@ -16,11 +18,25 @@ SESSIONS = {
 
 
 def positive_price(value):
+    if isinstance(value, bool):
+        return 0.0
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return number if math.isfinite(number) and number > 0 else 0.0
+
+
+def daily_change_pct(price, quote):
+    """Compare a regular-session quote with its own previous close."""
+    if not quote or quote.get("state") == "mixed":
+        return None
+    current = positive_price(price)
+    previous = positive_price(quote.get("previous_close"))
+    if not current or not previous:
+        return None
+    change = (current - previous) / previous * 100
+    return change if math.isfinite(change) else None
 
 
 def quote_time(value):
@@ -53,17 +69,23 @@ def normalize_quotes(values, prices):
             "market_state": market_state if isinstance(market_state, str) and market_state in SESSIONS else "",
             "state": state if state in ("received", "mixed", "cached") else "cached",
         }
+        previous = positive_price(item.get("previous_close"))
+        if previous and state != "mixed":
+            quotes[key]["previous_close"] = previous
     return quotes
 
 
-def observation(provider, observed_at, *, price_at=None, market_state=None):
-    return {
+def observation(provider, observed_at, *, price_at=None, market_state=None, previous_close=None):
+    quote = {
         "provider": provider,
         "observed_at": observed_at,
         "price_at": quote_time(price_at),
         "market_state": market_state or "",
         "state": "received",
     }
+    if previous := positive_price(previous_close):
+        quote["previous_close"] = previous
+    return quote
 
 
 def merge_observations(prices, computed_keys, instruments, raw_quotes, old_quotes, observed_at):
@@ -80,12 +102,17 @@ def merge_observations(prices, computed_keys, instruments, raw_quotes, old_quote
             fx = raw_quotes.get("TRY=X")
             provider = f'{meta["provider"]} + USD/TRY'
             if not fx:
-                observations[key] = {**meta, "provider": provider, "state": "mixed", "price_at": "", "market_state": ""}
+                observations[key] = {**observation(provider, observed_at), "state": "mixed"}
                 continue
             # A derived price is no newer than its oldest known component.
             price_at = min(meta["price_at"], fx["price_at"]) if meta["price_at"] and fx["price_at"] else ""
             market_state = "CLOSED" if meta["market_state"] == fx["market_state"] == "CLOSED" else ""
-            meta = observation(provider, observed_at, price_at=price_at, market_state=market_state)
+            base_close = positive_price(meta.get("previous_close"))
+            fx_close = positive_price(fx.get("previous_close"))
+            meta = observation(
+                provider, observed_at, price_at=price_at, market_state=market_state,
+                previous_close=base_close * fx_close / TROY_OUNCE_GRAMS,
+            )
         observations[key] = dict(meta)
     return observations
 

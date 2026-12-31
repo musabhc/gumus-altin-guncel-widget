@@ -1,9 +1,12 @@
 """Windows startup registration and application updates."""
 
+import ctypes
 import os
 import sys
 import tempfile
 import winreg
+from contextlib import contextmanager
+from ctypes import wintypes
 from tkinter import messagebox
 
 import requests
@@ -12,12 +15,41 @@ from piyasa.paths import app_path
 
 
 GITHUB_REPO = "musabhc/gumus-altin-guncel-widget"
+_INSTANCE_MUTEX = r"Local\PiyasaWidget-D7A84351-5085-45C3-8903-882269557C32"
+_ERROR_ALREADY_EXISTS = 183
 
 try:
     import _version
     VERSION = _version.__version__
 except ImportError:
     VERSION = "0.0.0-dev"
+
+
+@contextmanager
+def single_instance():
+    """Keep one Piyasa window per Windows session, including during startup."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateMutexW
+    create.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    # The handle alone keeps the name alive. Windows closes it even on a crash.
+    ctypes.set_last_error(0)
+    handle = create(None, False, _INSTANCE_MUTEX)
+    error = ctypes.get_last_error()
+    if not handle:
+        raise ctypes.WinError(error)
+    if error == _ERROR_ALREADY_EXISTS:
+        close(handle)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        close(handle)
 
 
 class AutoStartManager:

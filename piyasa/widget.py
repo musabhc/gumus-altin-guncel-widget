@@ -36,6 +36,7 @@ from piyasa.market.instruments import (
     safe_float,
 )
 from piyasa.market.quotes import (
+    daily_change_pct,
     merge_observations,
     observation,
     positive_price,
@@ -52,6 +53,7 @@ from piyasa.market.series import (
     price_changes,
     sample_chart_rows,
 )
+from piyasa.market.silver import SilverClose
 from piyasa.market.watchlist import WatchlistManager
 from piyasa.paths import ASSET_DIR, app_path, log_message
 from piyasa.portfolio.transactions import TransactionManager
@@ -130,6 +132,7 @@ class PiyasaWidget:
     def __init__(self):
         enable_high_dpi()
         self.history_db = MarketHistoryDB()
+        self._silver_close = SilverClose()
         self.root = tk.Tk()
         self.root.title("Market Widget")
 
@@ -717,6 +720,19 @@ class PiyasaWidget:
                 lambda event, r=row, ws=surface_widgets, key=instrument["key"]: self._set_price_row_hover(r, ws, key, False),
                 add="+",
             )
+        badge.bind("<Enter>", lambda _event: self.var_watch_period.set(
+            self._close_caption(instrument)
+        ), add="+")
+        badge.bind("<Leave>", lambda _event: self.var_watch_period.set(
+            self._widget_watch_period()
+        ), add="+")
+
+    def _close_caption(self, instrument):
+        quote = getattr(self, "_last_quotes", {}).get(instrument["key"], {})
+        previous = positive_price(quote.get("previous_close"))
+        if not previous:
+            return "Önceki kapanış yok"
+        return f"Önceki kapanış {format_instrument_value(instrument, previous)}"
 
     def rebuild_price_rows(self):
         if not hasattr(self, "price_rows_frame"):
@@ -874,7 +890,8 @@ class PiyasaWidget:
             row.pack(fill="x", pady=SPACING["xxs"] // 2)
 
     def _widget_watch_period(self):
-        return next((label for label, seconds in self.CHART_PERIOD_OPTIONS if seconds == self.sparkline_period.get()), "")
+        period = next((label for label, seconds in self.CHART_PERIOD_OPTIONS if seconds == self.sparkline_period.get()), "")
+        return f"Grafik {period} · Günlük %"
 
     def _update_widget_quote_labels(self):
         for key, label in getattr(self, "widget_quote_labels", {}).items():
@@ -945,8 +962,9 @@ class PiyasaWidget:
     def _format_change(self, change_pct):
         if change_pct is None:
             return "--"
-        sign = "+" if change_pct >= 0 else ""
-        return f"{sign}{turkish_number(change_pct, 1)}%"
+        rounded = round(change_pct, 2) or 0.0
+        sign = "+" if rounded > 0 else ""
+        return f"{sign}{turkish_number(rounded, 2)}%"
 
     def _sparkline_data(self, key, current_value):
         """Use earlier history for the line when the latest window has one price."""
@@ -1049,22 +1067,24 @@ class PiyasaWidget:
             return
         for instrument in self.watchlist:
             key = instrument["key"]
-            rows, change_pct, breaks = self._sparkline_data(key, prices.get(key))
+            rows, trend, breaks = self._sparkline_data(key, prices.get(key))
+            quote = getattr(self, "_last_quotes", {}).get(key)
+            change_pct = daily_change_pct(prices.get(key), quote)
             change_var = self.price_change_vars.get(key)
             badge = self.price_change_labels.get(key)
             if change_var:
                 change_var.set(self._format_change(change_pct))
             if badge:
-                if not change_pct:
+                if change_pct is None or not round(change_pct, 2):
                     badge.config(bg=THEME["surface_pressed"], fg=self.color_text_muted)
                 elif change_pct >= 0:
                     badge.config(bg=self.color_success_bg, fg=self.color_success)
                 else:
                     badge.config(bg=self.color_danger_bg, fg=self.color_danger)
-            if change_pct is None:
+            if not trend:
                 color = self.color_text_muted
             else:
-                color = self.color_danger if change_pct < 0 else self.color_success
+                color = self.color_danger if trend < 0 else self.color_success
             self._draw_sparkline(self.price_spark_canvases.get(key), rows, color, breaks)
 
     def _format_tl(self, value, decimals=0):
@@ -1895,7 +1915,7 @@ class PiyasaWidget:
                 ("min", "Min: --", 0, 0),
                 ("max", "Max: --", 0, 1),
                 ("avg", "Ort: --", 1, 0),
-                ("chg", "Değişim: --", 1, 1),
+                ("chg", "Dönem: --", 1, 1),
             ):
                 label = tk.Label(
                     metrics,
@@ -1930,7 +1950,7 @@ class PiyasaWidget:
                     labels["min"].config(text="Min: --")
                     labels["max"].config(text="Max: --")
                     labels["avg"].config(text="Ort: --")
-                    labels["chg"].config(text="Değişim: --", fg=self.color_text_muted)
+                    labels["chg"].config(text="Dönem: --", fg=self.color_text_muted)
                     continue
 
                 mn, mx = min(values), max(values)
@@ -1943,11 +1963,10 @@ class PiyasaWidget:
                 last_value = values[-1]
                 if first_value > 0:
                     chg = ((last_value - first_value) / first_value) * 100
-                    sign = "+" if chg >= 0 else ""
                     color = self.color_success if chg >= 0 else self.color_danger
-                    labels["chg"].config(text=f"Değişim: {sign}{chg:.1f}%", fg=color)
+                    labels["chg"].config(text=f"Dönem: {self._format_change(chg)}", fg=color)
                 else:
-                    labels["chg"].config(text="Değişim: --", fg=self.color_text_muted)
+                    labels["chg"].config(text="Dönem: --", fg=self.color_text_muted)
         except Exception as e:
             log_message(f"Stats error: {e}")
 
@@ -2042,7 +2061,7 @@ class PiyasaWidget:
         return None
 
     @staticmethod
-    def _extract_price(ticker):
+    def _extract_price(ticker, *, quote=None):
         try:
             fast_info = getattr(ticker, "fast_info", None)
             if fast_info:
@@ -2053,15 +2072,22 @@ class PiyasaWidget:
                     try:
                         val = fast_info.get(key) if hasattr(fast_info, "get") else getattr(fast_info, key, None)
                         price = positive_price(val)
-                        if price:
-                            return price
-                    except:
-                        pass
-        except:
+                    except Exception:
+                        continue
+                    if price:
+                        if quote is not None:
+                            try:
+                                quote["regularMarketPreviousClose"] = fast_info.get("regularMarketPreviousClose")
+                            except Exception:
+                                pass
+                        return price
+        except Exception:
             pass
 
         try:
             info = ticker.info
+            if quote is not None and isinstance(info, dict):
+                quote.update(info)
             return positive_price(info.get("regularMarketPrice"))
         except:
             return 0
@@ -2101,6 +2127,10 @@ class PiyasaWidget:
 
     def _quote_instruments(self):
         instruments = self.workspace_instruments()
+        if (any(item.get("source") == "silver_spot_try" for item in instruments)
+                and not any(item["key"] == "gumus_ons" for item in instruments)):
+            # Keep collecting the spot close when only the gram row is visible.
+            instruments.append(next(item for item in default_watchlist() if item["key"] == "gumus_ons"))
         if (any(item.get("currency") == "$" or item.get("source") in ("metal_try", "silver_spot_try") for item in instruments)
                 and not any(item["key"] == "dolar" for item in instruments)):
             instruments.append(next(item for item in default_watchlist() if item["key"] == "dolar"))
@@ -2134,7 +2164,10 @@ class PiyasaWidget:
             price = safe_float(payload.get("price"), 0)
             if metadata is not None and 1 < price < 1000:
                 now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                metadata[SILVER_SPOT_SYMBOL] = observation("Gold API", now, price_at=payload.get("updatedAt"))
+                metadata[SILVER_SPOT_SYMBOL] = observation(
+                    "Gold API", now, price_at=payload.get("updatedAt"),
+                    previous_close=payload.get("previousClose"),
+                )
             return price if 1 < price < 1000 else 0
         except Exception as e:
             log_message(f"Spot gümüş verisi alınamadı: {e}")
@@ -2396,16 +2429,21 @@ class PiyasaWidget:
                 provider_data = {}
             if not isinstance(provider_data, dict):
                 provider_data = {}
-            provider_price = positive_price(provider_data.get("regularMarketPrice"))
-            price = provider_price or self._extract_price(ticker)
+            price = positive_price(provider_data.get("regularMarketPrice"))
+            if not price:
+                provider_data = {}
+                price = self._extract_price(ticker, quote=provider_data if metadata is not None else None)
             if price:
                 prices[symbol] = price
                 if metadata is not None:
                     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     metadata[symbol] = observation(
                         "Yahoo Finance", now,
-                        price_at=provider_data.get("regularMarketTime") if provider_price else None,
+                        price_at=provider_data.get("regularMarketTime"),
                         market_state=session_from_metadata(provider_data, now),
+                        # chartPreviousClose precedes the entire history request (often 5d).
+                        previous_close=positive_price(provider_data.get("regularMarketPreviousClose"))
+                        or provider_data.get("previousClose"),
                     )
         return prices
 
@@ -2457,7 +2495,11 @@ class PiyasaWidget:
                 spot_silver = self._fetch_spot_silver_price(metadata=raw_quotes)
                 if spot_silver:
                     raw_prices[SILVER_SPOT_SYMBOL] = spot_silver
-                    raw_quotes.setdefault(SILVER_SPOT_SYMBOL, observation("Gold API", datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                    spot = raw_quotes.setdefault(
+                        SILVER_SPOT_SYMBOL, observation("Gold API", datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                    )
+                    if spot.get("price_at") and not spot.get("previous_close"):
+                        spot["previous_close"] = self._silver_close.get(self.history_db, spot["price_at"])
             try:
                 raw_prices.update(self._fetch_raw_prices(self._required_yahoo_symbols(instruments), metadata=raw_quotes))
             except Exception as error:

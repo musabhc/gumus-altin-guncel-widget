@@ -410,11 +410,15 @@ class IsolatedTkSmokeTest(unittest.TestCase):
         self.assertEqual([item["key"] for item in reloaded.instruments], expected)
         self.assertEqual((self.app.root.winfo_x(), self.app.root.winfo_y()), original_position)
 
-    def test_mini_chart_period_applies_to_line_and_change_and_survives_reload(self):
+    def test_mini_chart_period_changes_line_but_not_daily_badge_and_survives_reload(self):
         self._require_tk()
         self._build_piyasa_widget()
         self.assertEqual(self.app.sparkline_period.get(), 86400)
         main_chart_period = self.app.chart_period.get()
+        self.app.guncelle_arayuz({
+            "prices": {"thyao": 125},
+            "quotes": {"thyao": {"previous_close": 130, "state": "received"}},
+        })
         for _label, seconds in self.app.CHART_PERIOD_OPTIONS:
             self.app.sparkline_period_control.select(seconds)
             with patch.object(self.app, "_cached_history_series", return_value=(
@@ -425,8 +429,14 @@ class IsolatedTkSmokeTest(unittest.TestCase):
                 self.assertEqual(change, 25)
                 self.assertEqual(breaks, (1,))
                 history.assert_called_once_with("thyao", seconds)
+                self.app._update_price_row_visuals(self.app._last_prices)
+                self.assertEqual(self.app.price_change_vars["thyao"].get(), "-3,85%")
+                self.assertEqual(self.app.price_change_labels["thyao"].cget("fg"), self.app.color_danger)
+                self.assertIn("Günlük %", self.app.var_watch_period.get())
             self.assertEqual(self.app._load_preferences()["sparkline_period"], seconds)
         self.assertEqual(self.app.chart_period.get(), main_chart_period)
+        self.app.guncelle_arayuz({"prices": {"thyao": 125}})
+        self.assertEqual(self.app.price_change_vars["thyao"].get(), "--")
         self.assert_temp_path(self.app.preferences_path)
         with open(self.app.preferences_path, "w", encoding="utf-8") as target:
             json.dump({"sparkline_period": 999}, target)

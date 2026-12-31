@@ -604,7 +604,7 @@ class DesktopWorkspace(tk.Toplevel):
             self.watch_keys = keys
             self._rebuild_watchlist()
         period = PERIOD_LABELS.get(self.app.sparkline_period.get(), "")
-        self.watch_caption.config(text=f"Değişim · {period}" if period else "")
+        self.watch_caption.config(text=f"Grafik {period} · Günlük %" if period else "Günlük %")
         for key, (button, spark, value, change, quote_status) in self.watch_rows.items():
             data = self.app.workspace_watch_row(key)
             if data is None:

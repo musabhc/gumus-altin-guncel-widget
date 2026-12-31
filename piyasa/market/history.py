@@ -333,6 +333,19 @@ class MarketHistoryDB:
             clauses.append("source_symbol = ?")
             params.append(source_symbol)
 
+    def spot_silver_close(self, cutoff):
+        """Use only a spot quote recorded during the post-close trading break."""
+        start = normalize_history_timestamp(cutoff)
+        end = normalize_history_timestamp(cutoff + timedelta(hours=1))
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT price FROM market_price_history "
+                "WHERE instrument_key='gumus_ons' AND source_symbol='XAG' AND interval='live' "
+                "AND timestamp >= ? AND timestamp < ? ORDER BY timestamp DESC LIMIT 1",
+                (start, end),
+            ).fetchone()
+        return positive_price(row[0]) if row else None
+
     def get_history(
         self,
         instrument_key="gumus_tl",
